@@ -25,6 +25,7 @@ app.py — GMGN AI Trader 本地后端 (FastAPI)
 
 from __future__ import annotations
 import json, os, re, subprocess, random, datetime, pathlib, threading, math, shlex, time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, asdict
 from typing import Optional
 
@@ -70,6 +71,13 @@ CFG = {
     # 选择质量：共识 = 聪明钱(smart_degen) + 知名KOL(renowned) 计数之和
     "min_smart_money_confluence": 1,
     "min_llm_conviction": 0.6,
+    # dev 评估维度：初排后只对前 dev_pool_n 个幸存者额外查 dev 历史（token info 的 dev 对象），
+    # 结果按地址缓存 dev_info_ttl_s 秒（dev 历史变化慢，跨轮复用、不每轮重拉，省 cli 配额）。
+    "dev_pool_n": 24,            # >llm_max，让 dev 子分能重排 gate3 名额边界
+    "dev_info_ttl_s": 600,
+    "min_dev_score": 0.15,       # dev 评分过滤：低于此分（工厂号/连环换皮/喷币）直接砍，不进 LLM/待决策
+    "dev_sec_scan_n": 3,         # dev 安全扫描：对该 dev 最近 N 个发币逐个查 token security（不安全则降分+提示风险）
+    "dev_fetch_workers": 8,      # dev 历史并发拉取线程数：冷缓存首轮把 24×(info+created+扫描) 串行 cli 改为并发，省掉「一直 loading」的长延时（subprocess 等待时释放 GIL）
     # 排序档位：趋势动能跟随（看现在在不在涨、买盘强不强、量价齐升）
     "rank_profile": "momentum",
     "rank_weights": {
@@ -79,6 +87,7 @@ CFG = {
         "turnover": 12,     # 换手率 = 成交量/市值
         "consensus": 12,    # 聪明钱+KOL 共识（降权，避免老盘累计量霸榜）
         "safety": 10,       # 放权 + 筹码分散
+        "dev": 12,          # dev 评估子分（历史金狗加分 / 连环发币·删推·已清仓减分）
     },
     "momentum_reject_chg1h": -0.12,  # 1h 跌超 12%
     "momentum_reject_chg5m": -0.06,  # 且 5m 仍在跌 → 判阴跌、LLM reject
@@ -93,14 +102,18 @@ CFG = {
 }
 # 各链「原生/币种」token 地址（买入时作 input、卖出时作 output）。
 # 地址来自 gmgn-cli 权威 Chain Currencies 表，绝不能凭记忆改（错一个字符会静默失败）。
+# robinhood：gmgn-cli 1.5.1 新增支持，但其 README 的 Chain Currencies 表没列出该链币种——
+# 已用 `gmgn-cli token info --chain robinhood --address 0x000...000 --raw` 实测确认
+# （返回 symbol=ETH, decimals=18），与 base/eth 同款 EVM 原生币空地址约定一致，非凭记忆填写。
 NATIVE_TOKEN = {
-    "sol":  "So11111111111111111111111111111111111111112",
-    "bsc":  "0x0000000000000000000000000000000000000000",   # BNB native
-    "base": "0x0000000000000000000000000000000000000000",   # ETH native
-    "eth":  "0x0000000000000000000000000000000000000000",   # ETH native
+    "sol":       "So11111111111111111111111111111111111111112",
+    "bsc":       "0x0000000000000000000000000000000000000000",   # BNB native
+    "base":      "0x0000000000000000000000000000000000000000",   # ETH native
+    "eth":       "0x0000000000000000000000000000000000000000",   # ETH native
+    "robinhood": "0x0000000000000000000000000000000000000000",   # ETH native（实测确认，见上）
 }
 # 原生币最小单位精度：SOL=9(lamports)，EVM 原生币=18(wei)。买入金额 = size * 10**decimals。
-NATIVE_DECIMALS = {"sol": 9, "bsc": 18, "base": 18, "eth": 18}
+NATIVE_DECIMALS = {"sol": 9, "bsc": 18, "base": 18, "eth": 18, "robinhood": 18}
 def native_token(chain): return NATIVE_TOKEN.get(chain, NATIVE_TOKEN["sol"])
 def native_decimals(chain): return NATIVE_DECIMALS.get(chain, 9)
 
@@ -197,9 +210,12 @@ class GMGNAdapter:
     def market_trending(self, **kw) -> list[dict]: raise NotImplementedError
     def token_info(self, addr) -> dict: raise NotImplementedError
     def token_price(self, addr) -> float: raise NotImplementedError
+    def dev_info(self, addr) -> dict: raise NotImplementedError   # dev 评估：归一化 creator/dev 历史
+    def created_tokens(self, wallet) -> dict: raise NotImplementedError  # dev 钱包发币历史（含存活率）
     def token_security(self, addr) -> dict: raise NotImplementedError
     def token_holders(self, addr) -> dict: raise NotImplementedError
     def portfolio_stats(self, wallet) -> dict: raise NotImplementedError
+    def wallet_activity(self, wallet, limit=100, cursor=None) -> dict: raise NotImplementedError  # 钱包逐笔交易（进场市值/闪买闪卖）
     def swap(self, **kw) -> dict: raise NotImplementedError
     def order_get(self, order_id) -> dict: raise NotImplementedError
     def wallet_address(self) -> str: raise NotImplementedError
@@ -210,7 +226,23 @@ class LiveGMGN(GMGNAdapter):
     def __init__(self, chain="sol"):
         self.chain = chain
         self.env = {**os.environ, **load_env()}
+        # 部分网络环境对 openapi.gmgn.ai 做 TLS 中间人检查（自定义 CA，系统 Keychain 已信任但
+        # Node 内置证书库不认），导致 gmgn-cli 报 "self-signed certificate in certificate chain"。
+        # --use-system-ca 让 Node 改走系统信任链，规避这个误判。
+        if "--use-system-ca" not in self.env.get("NODE_OPTIONS", ""):
+            self.env["NODE_OPTIONS"] = (self.env.get("NODE_OPTIONS", "") + " --use-system-ca").strip()
         self._wallet_cache: dict[str, str] = {}   # chain -> bound wallet address
+
+    @staticmethod
+    def _check_code(resp):
+        # gmgn-cli 限流/配额/瞬时错误时常以 exit 0 + 业务码返回（code 非 0，且无 data/rank）。
+        # 不校验就会被下游静默当成「空热榜」→ 列表整页清空。显式抛错，让调用方走失败分支。
+        if isinstance(resp, dict):
+            code = resp.get("code")
+            if code not in (0, None):
+                msg = resp.get("msg") or resp.get("message") or resp.get("error") or ""
+                raise RuntimeError(f"gmgn-cli code={code} {msg}".strip())
+        return resp
 
     def _cli(self, *args) -> dict:
         cmd = ["gmgn-cli", *args, "--chain", self.chain, "--raw"]
@@ -218,7 +250,7 @@ class LiveGMGN(GMGNAdapter):
                              timeout=25, env=self.env)
         if out.returncode != 0:
             raise RuntimeError(f"gmgn-cli error: {out.stderr.strip()}")
-        return json.loads(out.stdout)
+        return self._check_code(json.loads(out.stdout))
 
     def _run_cmd(self, cmd_str: str) -> dict:
         """执行用户自定义的完整 gmgn-cli 命令（不经 shell，避免注入扩大）。"""
@@ -230,7 +262,7 @@ class LiveGMGN(GMGNAdapter):
         out = subprocess.run(parts, capture_output=True, text=True, timeout=25, env=self.env)
         if out.returncode != 0:
             raise RuntimeError(f"gmgn-cli error: {out.stderr.strip()}")
-        return json.loads(out.stdout)
+        return self._check_code(json.loads(out.stdout))
 
     def market_trending(self, cmd=None, interval="1h", orderby="volume", limit=100,
                         filters=("not_wash_trading",)):
@@ -243,8 +275,10 @@ class LiveGMGN(GMGNAdapter):
             for f in filters:
                 args += ["--filter", f]
             resp = self._cli(*args)
-        data = resp.get("data", resp)
-        return data.get("rank", data.get("tokens", []))
+        data = resp.get("data") or resp                 # data 可能为 null（错误payload）→ 回退到 resp
+        if not isinstance(data, dict):
+            return []
+        return data.get("rank") or data.get("tokens") or []
 
     def token_info(self, addr):
         return self._cli("token", "info", "--address", addr)
@@ -255,6 +289,45 @@ class LiveGMGN(GMGNAdapter):
         p = d.get("price")
         return _f(p.get("price")) if isinstance(p, dict) else _f(p)
 
+    def created_tokens(self, wallet):
+        # dev 钱包发币历史：portfolio created-tokens（含 inner_count 喷币量 / open_ratio 存活率 / 逐币状态）
+        return self._cli("portfolio", "created-tokens", "--wallet", wallet)
+
+    def dev_info(self, addr):
+        # dev 评估数据源：① token info 的 dev 对象（creator 地址/换皮历史/已清仓） +
+        # ② portfolio created-tokens 查该 creator 钱包的发币历史（喷币量/存活率/逐币 rug 判定）。
+        d = self._cli("token", "info", "--address", addr)
+        info = d.get("data", d) if isinstance(d, dict) else {}
+        dp = _dev_from_info(info)
+        creator = (info.get("dev") or {}).get("creator_address")
+        if creator:
+            try:
+                ct = self.created_tokens(creator)
+                _merge_created(dp, ct.get("data", ct) if isinstance(ct, dict) else {})
+                self._scan_dev_security(dp)   # 逐币安全扫描（最近 N 个发币）
+            except Exception:
+                pass    # created-tokens 查不到 → dev_score 回退用 token-info 字段，不阻断
+        return dp
+
+    def _scan_dev_security(self, dp: dict):
+        # 对 dev 最近 dev_sec_scan_n 个发币逐个 token security，统计不安全数（不安全→降分+提示风险）
+        recent = dp.pop("_recent", [])
+        checked = unsafe = 0; risks = []
+        for addr in recent:
+            try:
+                bad = _security_unsafe(self.token_security(addr), self.chain)
+            except Exception:
+                continue
+            checked += 1
+            if bad:
+                unsafe += 1
+                if bad not in risks:
+                    risks.append(bad)
+        dp["sec_checked"] = checked
+        dp["sec_unsafe"] = unsafe
+        dp["sec_risks"] = risks                                       # 去重的风险标签（展示用）
+        dp["sec_risk_rate"] = round(unsafe / checked, 3) if checked else 0.0
+
     def token_security(self, addr):
         # 归一化为逃生监控所需的安全快照（真实 1.3.9 无 security_score）
         d = self._cli("token", "security", "--address", addr)
@@ -264,12 +337,22 @@ class LiveGMGN(GMGNAdapter):
             renounced_freeze=_b(d.get("renounced_freeze_account")),
             burn_ratio=_f(d.get("burn_ratio")),
             top10=_f(d.get("top_10_holder_rate")),
+            # dev 安全扫描用：EVM 是否开源 / 是否貔貅（不可卖）。Sol 无开源概念，扫描里按链区分
+            open_source=_b(d.get("is_open_source") if d.get("is_open_source") is not None else d.get("open_source")),
+            can_not_sell=_b(d.get("can_not_sell")),
         )
 
     def token_holders(self, addr):
         return self._cli("token", "holders", "--address", addr)
 
-    def portfolio_stats(self, w):   return self._cli("portfolio", "stats", "--wallet", w)
+    def portfolio_stats(self, w):   return self._cli("portfolio", "stats", "--wallet", w, "--period", "7d")
+
+    def wallet_activity(self, w, limit=100, cursor=None):
+        # 逐笔交易记录：买入行含 price_usd + token.total_supply → 进场市值；买卖时间戳配对 → 持仓时长
+        args = ["portfolio", "activity", "--wallet", w, "--limit", str(limit)]
+        if cursor:
+            args += ["--cursor", cursor]
+        return self._cli(*args)
 
     def wallet_address(self) -> str:
         """取绑定到 API Key 的本链钱包地址（swap 的 --from 必须与 Key 绑定一致）。
@@ -301,6 +384,35 @@ class LiveGMGN(GMGNAdapter):
     def order_get(self, order_id):  return self._cli("order", "get", "--order-id", order_id)
 
 
+# ──────────────────────────────────────────────────────────────────────────
+# Mock 钱包画像合成：按地址稳定选一种"交易风格原型"，让免 key 演示能展示多类钱包。
+# 6 种原型：狙击手 / 钻石手 / 巨鲸 / 机器人 / dev 发币方 / 亏损韭菜。字段与 LiveGMGN
+# portfolio stats / activity 输出严格同构，前端/评分逻辑对 Mock 与 Live 无需分支。
+# ──────────────────────────────────────────────────────────────────────────
+def _stable_seed(s: str) -> int:
+    # 不依赖 PYTHONHASHSEED 的稳定哈希：同一地址每次都落到同一原型 + 同一组随机数
+    return sum((i + 1) * ord(c) for i, c in enumerate(s or "x")) & 0x7FFFFFFF
+
+# 原型: (key, 中文名, 均持秒, 进场<100k占比, 5秒闪买闪卖占比, 7D笔数, 胜率, 7D盈亏USD, ROI, 单币数, 大亏占比, 是dev, 推特粉)
+_MOCK_ARCHETYPES = [
+    ("sniper",  "超低市值早期·高频狙击", 172800, 0.99, 0.23, 1895, 0.31,  12900,  0.011, 724, 0.001, False, 2930),
+    ("diamond", "精选低频·长持",         864000, 0.30, 0.01,   42, 0.57,  38000,  0.42,   61, 0.03,  False,  180),
+    ("whale",   "大额建仓·波段",         259200, 0.45, 0.02,  120, 0.49, 210000,  0.18,   88, 0.05,  False, 1200),
+    ("bot",     "全自动·科学家",          600,    0.85, 0.61, 4120, 0.52,   8300, -0.004, 610, 0.02,  False,    0),
+    ("dev",     "发币方·工厂号",          3600,   0.95, 0.00,   38, 0.05,  -4200, -0.30,   40, 0.55,  True,     0),
+    ("devgood", "正经发币方·长期项目",     259200, 0.60, 0.00,   12, 0.50,  52000,  0.35,   14, 0.08,  True,    650),
+    ("degen",   "追高接盘·赌徒",          43200,  0.80, 0.15,  380, 0.22, -15600, -0.41,  210, 0.34,  False,   90),
+]
+
+def _mock_wallet_spec(wallet: str) -> dict:
+    seed = _stable_seed(wallet)
+    a = _MOCK_ARCHETYPES[seed % len(_MOCK_ARCHETYPES)]
+    (key, style, hold_s, under100k, flip, trades, winrate, pnl, roi, tokens, big_loss, is_dev, fans) = a
+    return dict(key=key, style=style, hold_s=hold_s, under100k=under100k, flip=flip,
+                trades=trades, winrate=winrate, pnl=pnl, roi=roi, tokens=tokens,
+                big_loss=big_loss, is_dev=is_dev, fans=fans, seed=seed)
+
+
 class MockGMGN(GMGNAdapter):
     """模拟真实 gmgn-cli 1.3.9 的 JSON 结构（trending 行内富字段 + 归一化安全），含若干陷阱。
     用于无 key 联调与回测；字段名/语义与 LiveGMGN 输出严格同构，适配器可互换。"""
@@ -312,7 +424,10 @@ class MockGMGN(GMGNAdapter):
         def tok(symbol, price, mcap, vol, chg1h, *, chg5m=None, buys=600, sells=400,
                 honeypot=0, mint=1, freeze=1, burn=0.0,
                 buy_tax=0.0, sell_tax=0.0, rug=0.0, bundler=0.05, dev=0.03, top10=0.25,
-                degen=0, renowned=0, sniper=0, age_min=45):
+                degen=0, renowned=0, sniper=0, age_min=45,
+                dev_open=6, dev_status="creator_hold", dev_bal=1.0, dev_ath_mc=0.0,
+                dev_delpost=0, dev_cto=0, dev_imgdup=0,
+                dev_inner=0, dev_surv=1.0, dev_badsec=0):
             if chg5m is None:
                 chg5m = round(chg1h * 0.3, 2)   # 默认 5m 与 1h 同向
             return dict(symbol=symbol, price=price, market_cap=mcap, volume=vol,
@@ -321,11 +436,17 @@ class MockGMGN(GMGNAdapter):
                         renounced_mint=mint, renounced_freeze_account=freeze, burn_ratio=burn,
                         buy_tax=buy_tax, sell_tax=sell_tax, rug_ratio=rug, bundler_rate=bundler,
                         dev_team_hold_rate=dev, top_10_holder_rate=top10, smart_degen_count=degen,
-                        renowned_count=renowned, sniper_count=sniper, age_min=age_min)
+                        renowned_count=renowned, sniper_count=sniper, age_min=age_min,
+                        # dev 评估维度（与真实 token info 的 dev 对象同构）
+                        dev_open_count=dev_open, dev_token_status=dev_status, dev_token_balance=dev_bal,
+                        dev_ath_mc=dev_ath_mc, dev_del_post=dev_delpost, dev_cto=dev_cto,
+                        dev_imgdup=dev_imgdup, dev_inner=dev_inner, dev_surv=dev_surv,
+                        dev_badsec=dev_badsec)
         return {
             # 干净 + 强共识 → 高优先级 ACTION
             "CLEANCATxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx":
-                tok("CLEANCAT", 0.0021, 180_000, 950_000, 35.0, bundler=0.04, dev=0.03, top10=0.22, degen=2, renowned=1, age_min=42),
+                tok("CLEANCAT", 0.0021, 180_000, 950_000, 35.0, bundler=0.04, dev=0.03, top10=0.22, degen=2, renowned=1, age_min=42,
+                    dev_open=5, dev_ath_mc=8_000_000, dev_inner=5, dev_surv=1.0),   # 优质 dev：5发全活·出过金狗·不喷币
             # honeypot → gate1 避雷
             "RUGPULLyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy":
                 tok("RUGPULL", 0.0009, 60_000, 400_000, 180.0, honeypot=1, mint=0, freeze=0, bundler=0.22, dev=0.18, top10=0.61, degen=1),
@@ -337,13 +458,16 @@ class MockGMGN(GMGNAdapter):
                 tok("NOAUTH", 0.003, 120_000, 520_000, 22.0, mint=0, bundler=0.08, dev=0.04, top10=0.30, degen=1),
             # 干净但 1h 已暴涨 → LLM 判 late（gate4）
             "LATEMOONwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww":
-                tok("LATEMOON", 0.05, 4_800_000, 1_200_000, 250.0, bundler=0.06, dev=0.04, top10=0.28, degen=2, sniper=3, age_min=900),
+                tok("LATEMOON", 0.05, 4_800_000, 1_200_000, 250.0, bundler=0.06, dev=0.04, top10=0.28, degen=2, sniper=3, age_min=900,
+                    dev_open=180, dev_ath_mc=30_000, dev_imgdup=8, dev_inner=2000, dev_surv=0.01, dev_badsec=2),   # 内盘沉底2000·存活1%·复用同图·发过不安全币 → 工厂号
             # 干净，弱共识 → ACTION
             "GOODDOGvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv":
-                tok("GOODDOG", 0.0008, 140_000, 880_000, 28.0, bundler=0.05, dev=0.02, top10=0.25, degen=1, renowned=0, age_min=51),
+                tok("GOODDOG", 0.0008, 140_000, 880_000, 28.0, bundler=0.05, dev=0.02, top10=0.25, degen=1, renowned=0, age_min=51,
+                    dev_open=140, dev_ath_mc=50_000, dev_inner=600, dev_surv=0.02, dev_badsec=1),   # 内盘沉底600·存活2% → 工厂号
             # 干净 → ACTION（可能触并发/敞口风控 → risk_warn）
             "BASEPEPEuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu":
-                tok("BASEPEPE", 0.0015, 160_000, 760_000, 31.0, bundler=0.07, dev=0.03, top10=0.30, degen=1, age_min=60),
+                tok("BASEPEPE", 0.0015, 160_000, 760_000, 31.0, bundler=0.07, dev=0.03, top10=0.30, degen=1, age_min=60,
+                    dev_open=12, dev_status="creator_close", dev_bal=0.0, dev_inner=15, dev_surv=0.55),   # 已清仓·存活55% → 中性偏弱
             # 干净但零共识 → gate2 共识门
             "LONECOINllllllllllllllllllllllllllllllllllll":
                 tok("LONECOIN", 0.0012, 100_000, 300_000, 18.0, bundler=0.06, dev=0.03, top10=0.28, degen=0, renowned=0),
@@ -375,7 +499,81 @@ class MockGMGN(GMGNAdapter):
         d = self.db[addr]
         return dict(honeypot=bool(d["is_honeypot"]), renounced_mint=bool(d["renounced_mint"]),
                     renounced_freeze=bool(d["renounced_freeze_account"]),
-                    burn_ratio=d["burn_ratio"], top10=d["top_10_holder_rate"])
+                    burn_ratio=d["burn_ratio"], top10=d["top_10_holder_rate"],
+                    open_source=True, can_not_sell=False)
+
+    def created_tokens(self, wallet):
+        # dev 原型的钱包 → 合成发币历史（供钱包评估的 dev 分支）；其余钱包 → 空壳
+        sp = _mock_wallet_spec(wallet)
+        if not sp["is_dev"]:
+            return dict(open_count=0, inner_count=0, open_ratio=1.0, creator_ath_info={}, tokens=[])
+        rnd = random.Random(sp["seed"])
+        n = sp["tokens"]; m = min(max(n, 1), 40)
+        factory = sp["big_loss"] >= 0.4                             # 高 rug 率 = 工厂号
+        surv = round(1 - sp["big_loss"], 3)                         # 存活率 = 1 - 大亏(rug)占比
+        alive_n = round(m * surv)
+        reuse = 6 if factory else 0                                 # 工厂号复用同一张 logo（换皮重发）
+        toks = [dict(token_address=f"{wallet[:6]}MT{i}", chain="sol",
+                     is_open=(i < alive_n), liquidity_less_4k=(i >= alive_n),
+                     logo=("DUP" if i < reuse else f"L{i}"),
+                     create_timestamp=2_000_000 + i) for i in range(m)]
+        inner = 1800 if factory else 25
+        return dict(open_count=n, inner_count=inner, open_ratio=surv,
+                    creator_ath_info={"ath_mc": 60_000 if factory else 500_000},
+                    tokens=toks)
+
+    def wallet_activity(self, wallet, limit=100, cursor=None):
+        # 合成逐笔交易：进场市值分布 + 5秒闪买闪卖，与 LiveGMGN portfolio activity 同构
+        sp = _mock_wallet_spec(wallet); rnd = random.Random(sp["seed"] + 7)
+        n = min(int(limit or 100), max(20, min(sp["trades"], 200)))
+        acts = []; ts = 1_783_600_000
+        for i in range(n):
+            low = rnd.random() < sp["under100k"]
+            mcap = rnd.uniform(8_000, 90_000) if low else rnd.uniform(120_000, 3_000_000)
+            supply = 1_000_000_000.0
+            price = mcap / supply
+            buy_ts = ts - i * 90
+            acts.append(dict(event_type="buy", timestamp=buy_ts,
+                             token=dict(address=f"{wallet[:5]}TK{i}", symbol=f"MK{i}",
+                                        total_supply=str(int(supply))),
+                             price_usd=str(price), gas_usd=str(round(rnd.uniform(0.05, 0.4), 4)),
+                             cost_usd=str(round(rnd.uniform(20, 400), 2))))
+            # 卖出：flip 概率下 5 秒内闪卖，否则按均持时长后卖
+            fast = rnd.random() < sp["flip"]
+            sell_ts = buy_ts + (rnd.randint(1, 5) if fast else int(sp["hold_s"] * rnd.uniform(0.4, 1.6)))
+            acts.append(dict(event_type="sell", timestamp=sell_ts,
+                             token=dict(address=f"{wallet[:5]}TK{i}", symbol=f"MK{i}",
+                                        total_supply=str(int(supply))),
+                             price_usd=str(price * rnd.uniform(0.6, 2.4)),
+                             gas_usd=str(round(rnd.uniform(0.05, 0.4), 4)),
+                             cost_usd=str(round(rnd.uniform(20, 400), 2))))
+        return dict(activities=acts, next=None)
+
+    def dev_info(self, addr):
+        # 与 LiveGMGN.dev_info 同构：token-info 字段 + created-tokens 发币历史（存活率/喷币量）合并
+        d = self.db[addr]
+        status = d["dev_token_status"]; bal = d["dev_token_balance"]
+        dp = dict(
+            creator="MOCKDEV" + addr[:8], open_count=d["dev_open_count"], status=status, balance=bal,
+            exited=(bal <= 0 and any(s in status for s in ("close", "clear"))),
+            ath_mc=d["dev_ath_mc"], del_post_count=d["dev_del_post"],
+            create_count=d["dev_open_count"], cto=bool(d["dev_cto"]))
+        # 合成发币历史 tokens 数组（让 _merge_created 能逐币分类出存活/rug，与 Live 同构）
+        n = d["dev_open_count"]; m = min(max(n, 1), 40); alive_n = round(m * d["dev_surv"])
+        toks = [dict(token_address=f"{addr[:6]}MT{i}", chain="sol",
+                     is_open=(i < alive_n), liquidity_less_4k=(i >= alive_n),
+                     create_timestamp=2_000_000 + i) for i in range(m)]
+        _merge_created(dp, dict(open_count=n, inner_count=d["dev_inner"],
+                                open_ratio=d["dev_surv"],
+                                creator_ath_info={"ath_mc": d["dev_ath_mc"]}, tokens=toks))
+        dp["own_img_reuse"] = d["dev_imgdup"]   # Mock：dev_imgdup 即"该 dev 自己复用 logo 的次数"
+        # 安全扫描结果（Mock 直接合成：dev_badsec 个最近币不安全）
+        dp.pop("_recent", None)
+        bad = d["dev_badsec"]; chk = min(CFG["dev_sec_scan_n"], max(1, n))
+        dp["sec_checked"] = chk; dp["sec_unsafe"] = min(bad, chk)
+        dp["sec_risks"] = (["可增发"] if bad else [])
+        dp["sec_risk_rate"] = round(min(bad, chk) / chk, 3) if chk else 0.0
+        return dp
 
     def token_holders(self, addr):
         d = self.db[addr]
@@ -383,7 +581,32 @@ class MockGMGN(GMGNAdapter):
                     top10_concentration=d["top_10_holder_rate"])
 
     def portfolio_stats(self, wallet):
-        return dict(wallet=wallet, win_rate=0.6, realized_pnl_sol=round(random.uniform(5, 200), 1))
+        # 与 LiveGMGN portfolio stats 同构：按地址原型合成 pnl_stat 分桶 + common 元信息
+        sp = _mock_wallet_spec(wallet); rnd = random.Random(sp["seed"] + 3)
+        tn = sp["tokens"]
+        lt = max(0, round(tn * sp["big_loss"]))                     # <-50%
+        gt5 = 1 if sp["pnl"] > 30000 else 0                          # >500%
+        x25 = round(tn * (0.02 if sp["winrate"] > 0.4 else 0.005))   # 200-500%
+        wins = round(tn * sp["winrate"])
+        x02 = max(0, wins - gt5 - x25)                               # 0-200%（含小赢）
+        n50 = max(0, tn - lt - gt5 - x25 - x02)                      # -50-0%
+        buy = round(sp["trades"] * 0.53); sell = sp["trades"] - buy
+        bought = abs(sp["pnl"]) / max(0.05, abs(sp["roi"])) if sp["roi"] else sp["trades"] * 200.0
+        return dict(
+            wallet_address=wallet, native_balance=str(round(rnd.uniform(2, 400), 3)),
+            realized_profit=str(sp["pnl"]), realized_profit_pnl=str(sp["roi"]),
+            buy=buy, sell=sell, bought_cost=str(round(bought, 2)),
+            sold_income=str(round(bought + sp["pnl"], 2)), total_cost=str(round(bought, 2)),
+            last_timestamp=1_783_600_000,
+            pnl_stat=dict(token_num=tn, winrate=sp["winrate"],
+                          pnl_lt_nd5_num=lt, pnl_nd5_0x_num=n50, pnl_0x_2x_num=x02,
+                          pnl_2x_5x_num=x25, pnl_gt_5x_num=gt5,
+                          avg_holding_period=sp["hold_s"]),
+            common=dict(tags=(["smart_degen"] if sp["pnl"] > 20000 else []),
+                        created_at=1_783_600_000 - 171 * 86400,
+                        twitter_fans_num=sp["fans"], followers_count=sp["fans"],
+                        is_blue_verified=sp["fans"] > 1000,
+                        created_token_count=(sp["tokens"] if sp["is_dev"] else 0)))
 
     def wallet_address(self) -> str:
         return "MOCKWALLET1111111111111111111111111111111111"
@@ -427,6 +650,85 @@ def _b(v) -> bool:
         return v.strip().lower() in ("1", "true", "yes")
     return False
 
+def _dev_from_info(info: dict) -> dict:
+    """从 token info 的 dev 对象归一化出 dev 评估所需字段（Live/Mock 同构）。
+    creator_open_count=dev 历史发币总数；ath_token_info.ath_mc=历史最佳币峰值市值；
+    creator_token_status/balance=是否已清仓本币。
+    ⚠️ 换皮重发不在这里取：改用 created-tokens 里「dev 自己各币的 logo 复用」判（见 _merge_created.own_img_reuse），
+    不用 token info 的全局 image_dup_count（别人盗图会误伤原作者）、也不用 twitter_name_change_history（推特号项目方随填，非 dev 身份）。"""
+    dev = (info or {}).get("dev") or {}
+    ath = dev.get("ath_token_info") or {}
+    status = str(dev.get("creator_token_status") or "")
+    bal = _f(dev.get("creator_token_balance"))
+    return dict(
+        creator=dev.get("creator_address") or "",
+        open_count=int(_f(dev.get("creator_open_count"))),
+        status=status, balance=bal,
+        exited=(bal <= 0 and any(s in status for s in ("close", "clear"))),
+        ath_mc=_f(ath.get("ath_mc")),
+        del_post_count=int(_f(dev.get("twitter_del_post_token_count"))),
+        create_count=int(_f(dev.get("twitter_create_token_count"))),
+        cto=bool(_b(dev.get("cto_flag"))),
+    )
+
+def _merge_created(dp: dict, ct: dict):
+    """把 portfolio created-tokens（dev 钱包发币历史）并入 dev 画像。pump.fun 分内盘(bonding curve)/外盘(迁移到正经池)：
+      inner_count = 一直卡在内盘、从未打满开外盘的币数（发出来没人接、沉底）；
+      open_count  = 真正打满开外盘/毕业的发币数；
+      open_ratio  = 开外盘率(毕业率) = open /(open + inner)，越低越像批量发币工厂；
+      creator_ath_info.ath_mc = 历史最佳币峰值。"""
+    ct = ct or {}
+    launches = int(_f(ct.get("open_count")))
+    dp["inner_count"] = int(_f(ct.get("inner_count")))      # 内盘沉底（未开外盘）
+    dp["launches"] = launches or dp.get("open_count", 0)    # 开外盘（毕业）
+    dp["survival_rate"] = _clamp(_f(ct.get("open_ratio")))  # 开外盘率(毕业率)
+    ath = (ct.get("creator_ath_info") or {}).get("ath_mc")
+    if ath:
+        dp["ath_mc"] = _f(ath)
+    # 逐币分类（demo 算法）：用 created-tokens 行内 is_open + liquidity_less_4k 判存活/rug，免额外 cli。
+    # 存活 = 仍在外盘且流动性未抽干；rug = 其余（已死/抽池/沉底）。alive+rug = 分析的币数。
+    toks = [t for t in (ct.get("tokens") or []) if isinstance(t, dict)]
+    alive = sum(1 for t in toks if t.get("is_open") and not t.get("liquidity_less_4k"))
+    total = len(toks)
+    dp["analyzed"] = total
+    dp["alive"] = alive
+    dp["rugged"] = max(0, total - alive)
+    dp["rug_rate"] = round((total - alive) / total, 3) if total else 0.0
+    # 换皮重发：只看「这个 dev 自己发的币」里有没有复用同一张 logo（排除别人盗图——盗图会抬高全局
+    # image_dup_count、误伤只发过 1 个币的原作者）。own_img_reuse = 自己发的币数 - 不同 logo 数 = 自重发次数。
+    logos = [t.get("logo") for t in toks if t.get("logo")]
+    dp["own_img_reuse"] = max(0, len(logos) - len(set(logos)))
+    # 最近 N 个币的地址（按发币时间倒序）→ 供逐币安全扫描
+    recent = sorted(toks, key=lambda t: -_f(t.get("create_timestamp")))[:CFG["dev_sec_scan_n"]]
+    dp["_recent"] = [t.get("token_address") for t in recent if t.get("token_address")]
+
+def _dev_reskin(dp: dict) -> float:
+    """换皮重发强度 0..1：只看「这个 dev 自己发的币」复用同一张 logo 的次数（own_img_reuse）。
+    ⚠️ 不用全局 image_dup_count——别人盗图发新币会抬高全局计数、误伤只发过 1 个币的原作者（用户指正）。
+    自重发 1 次容忍，2 次起算、5 次满。不用推特改名信号（推特号项目方随填，非 dev 身份）。"""
+    if not dp:
+        return 0.0
+    return _clamp((dp.get("own_img_reuse", 0) - 1) / 4.0)
+
+def _security_unsafe(sec: dict, chain: str) -> str | None:
+    """判一个币的 token security 是否不安全，返回风险标签（中文短语）或 None。按链区分判据：
+      Sol：可增发(未弃 mint) / 未弃冻结权 / 蜜罐；EVM：未开源 / 貔貅(不可卖) / 蜜罐。"""
+    if not sec:
+        return None
+    if sec.get("honeypot"):
+        return "蜜罐"
+    if chain == "sol":
+        if not sec.get("renounced_mint"):
+            return "可增发"
+        if not sec.get("renounced_freeze"):
+            return "未弃冻结权"
+    else:   # EVM: bsc / base / eth
+        if sec.get("can_not_sell"):
+            return "貔貅·卖不出"
+        if not sec.get("open_source"):
+            return "未开源"
+    return None
+
 @dataclass
 class TokenFeatures:
     address: str; symbol_raw: str; symbol_safe: str
@@ -443,6 +745,9 @@ class TokenFeatures:
     renowned: int = 0
     sniper_count: int = 0
     sm_confluence: int = 0   # = smart_degen + renowned
+    # dev 评估维度（额外查 dev 历史后回填；初排时为 None）
+    dev: dict | None = None        # 归一化 dev 历史（_dev_from_info）
+    dev_eval: float | None = None  # dev 子分 0..1（dev_score）
 
 class FeatureExtractor:
     """trending 一行已含几乎全部尽调字段，直接据此建特征（省掉逐个 info/security/holders）。"""
@@ -513,9 +818,10 @@ def hard_gates(f: TokenFeatures):
 # 5. 评分排序（ML 占位 / 砍狠）——只对过了硬门槛的幸存者打分
 #    生产可换成轻量 ML 排序模型；这里是确定性启发式，与前端 priCalc 对齐。
 # ──────────────────────────────────────────────────────────────────────────
-def priority_score(f: TokenFeatures, conv: float, crowd: str) -> int:
+def priority_score(f: TokenFeatures, conv: float, crowd: str, dev: float | None = None) -> int:
     # 趋势动能档：以"现在在不在涨、买盘强不强、量价齐升"为主，共识降权（避免老盘累计量霸榜）。
     # 各子分先归一化到 0..1，再按 CFG['rank_weights'] 加权；1h 阴跌则整体沉底。
+    # dev=dev 评估子分(0..1)，仅对查过 dev 历史的幸存者传入；None 则该维度不参与（初排）。
     w = CFG["rank_weights"]
     s_mom5  = _clamp((f.chg_5m + 0.05) / 0.30)          # -5%→0,  +25%→1（5m 主导）
     s_mom1h = _clamp((f.chg_1h + 0.10) / 0.60)          # -10%→0, +50%→1
@@ -526,9 +832,359 @@ def priority_score(f: TokenFeatures, conv: float, crowd: str) -> int:
               + 0.5 * _clamp((0.40 - f.top10) / 0.40)   # 放权 + 筹码分散
     s = (w["mom5m"] * s_mom5 + w["mom1h"] * s_mom1h + w["buy_pressure"] * s_buy
          + w["turnover"] * s_turn + w["consensus"] * s_cons + w["safety"] * s_safe)
+    if dev is not None:                                 # dev 评估维度（查过 dev 历史才计入）
+        s += w["dev"] * _clamp(dev)
     if f.chg_1h <= CFG["momentum_reject_chg1h"]:        # 阴跌沉底
         s *= 0.4
     return max(0, min(99, round(s)))
+
+def dev_score(dp: dict) -> float:
+    """dev 评估子分 0..1（越高=dev 质量越好）。确定性、纯代码（LLM 不碰）。
+    实现 demo 的真实算法：用 portfolio created-tokens 查 dev 钱包发币历史，逐币判存活/rug + 逐币安全扫描。
+      • 主分 = 存活率（1 - rug 率，逐币按 is_open+流动性分类）：dev 历史发的币活下来的比例。100%→优质、~1%→工厂号；
+      • 逐币安全扫描 sec_risk_rate：dev 最近发的币里不安全(可增发/未弃权/未开源/貔貅)的比例 → 降分 + 提示风险；
+      • 内盘沉底强罚 inner_count：海量币卡在内盘从没开外盘（动辄上千）= 批量发币工厂；
+      • 历史战绩 ath_mc 小幅加分，但**按存活率门控**（工厂的一次金狗是撞大运，不计入）；
+      • 换皮重发 reskin（复用同图）扣分；已清仓本币 exited 轻罚；cto 社区接管小幅正向。
+    回退：created-tokens 查不到 → 退化用 open_count（连环发币）+ ath 战绩打折。"""
+    if not dp:
+        return 0.5                                      # 查不到 → 中性，不偏袒也不冤杀
+    ath = dp.get("ath_mc", 0.0)
+    track = _clamp((math.log10(max(1.0, ath)) - 5.0) / 2.0)   # 历史最佳 $100k→0, $10M→1
+    # 主分用存活率：优先逐币分类(1-rug率)，否则开外盘率 open_ratio
+    if dp.get("analyzed", 0) > 0:
+        surv = 1.0 - dp.get("rug_rate", 0.0)
+    else:
+        surv = dp.get("survival_rate")
+    if surv is not None:                                # —— 主路径：存活率主导
+        s = 0.25 + 0.55 * surv
+        inner = dp.get("inner_count")
+        if inner is not None:                           # 内盘沉底强罚（卡内盘没开外盘）：50→0, 1000→满
+            s -= 0.30 * _clamp((inner - 50) / 950.0)
+        s += 0.15 * track * surv                        # 战绩仅对高存活 dev 计入（门控撞大运）
+    else:                                               # —— 回退：仅有 token-info 字段
+        serial = _clamp((dp.get("open_count", 0) - 20) / 180.0)
+        s = 0.30 + 0.55 * track * (1 - 0.7 * serial) - 0.20 * serial
+    s -= 0.35 * dp.get("sec_risk_rate", 0.0)            # 逐币安全扫描：dev 发过不安全币 → 降分
+    s -= 0.20 * _dev_reskin(dp)                         # 换皮重发扣分
+    if dp.get("exited"):                                # 已清仓本币 → 利益不对齐
+        s -= 0.10
+    if dp.get("cto"):                                   # 社区接管 → dev 跑路风险被淡化，小幅正向
+        s += 0.05
+    return round(_clamp(s), 3)
+
+# dev 历史按 (chain, address) 缓存：dev 数据变化慢，TTL 内跨轮/多 tab 复用，避免每轮重拉烧配额。
+_DEV_CACHE: dict = {}
+def get_dev_profile(g: GMGNAdapter, chain: str, addr: str) -> dict | None:
+    key = (chain, addr)
+    now = datetime.datetime.now(datetime.timezone.utc).timestamp()
+    hit = _DEV_CACHE.get(key)
+    if hit and now - hit[0] < CFG["dev_info_ttl_s"]:
+        return hit[1]
+    try:
+        dp = g.dev_info(addr)
+    except Exception:
+        return None                                     # 查不到 → 本轮按中性处理，不缓存失败、不阻断
+    _DEV_CACHE[key] = (now, dp)
+    return dp
+
+def _fetch_dev_profiles(g: GMGNAdapter, chain: str, addrs: list[str]) -> dict[str, dict | None]:
+    """并发拉一组地址的 dev 历史，返回 {address: dev_profile|None}。
+    缓存命中走不到线程池（get_dev_profile 内 TTL 判断），故首轮冷缓存才真正并发打 cli；
+    单地址直接同步拉（不值当起线程）。workers 上限约束并发，避免对 gmgn-cli 配额造成尖峰。"""
+    uniq = list(dict.fromkeys(a for a in addrs if a))
+    if len(uniq) <= 1:
+        return {a: get_dev_profile(g, chain, a) for a in uniq}
+    workers = max(1, min(CFG["dev_fetch_workers"], len(uniq)))
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        results = ex.map(lambda a: (a, get_dev_profile(g, chain, a)), uniq)
+        return dict(results)
+
+# ──────────────────────────────────────────────────────────────────────────
+# 5b. 钱包评估（第二个 Tab）：交易风格打标签 + 真实战绩分 + 可跟单分 + 跟单回测 + dev 覆盖
+#     全部确定性、纯代码（与选币一致，LLM 不碰打分/风控）。数据源：portfolio stats + activity
+#     + created-tokens（dev 分支）。核心洞察：高战绩 ≠ 你能抄到——拆成"真有本事"和"你跟能拿到"两个分。
+# ──────────────────────────────────────────────────────────────────────────
+def _norm_wallet_stats(raw: dict) -> dict:
+    """把 gmgn-cli portfolio stats 归一化。盈亏分布分桶语义（对齐参考页）：
+    gt_5=>500% · x2_5=200–500% · x0_2=0–200% · n50_0=−50–0% · lt_n50=<−50%。"""
+    s = (raw.get("data") if isinstance(raw, dict) and isinstance(raw.get("data"), dict) else raw) or {}
+    pnl = s.get("pnl_stat") or {}
+    common = s.get("common") or {}
+    buy = int(_f(s.get("buy"))); sell = int(_f(s.get("sell")))
+    tn = int(_f(pnl.get("token_num")))
+    dist = dict(gt_5=int(_f(pnl.get("pnl_gt_5x_num"))), x2_5=int(_f(pnl.get("pnl_2x_5x_num"))),
+                x0_2=int(_f(pnl.get("pnl_0x_2x_num"))), n50_0=int(_f(pnl.get("pnl_nd5_0x_num"))),
+                lt_n50=int(_f(pnl.get("pnl_lt_nd5_num"))))
+    realized = _f(s.get("realized_profit"))
+    return dict(
+        address=s.get("wallet_address") or "",
+        native_balance=_f(s.get("native_balance")),
+        realized_profit=realized, roi=_f(s.get("realized_profit_pnl")),
+        buy=buy, sell=sell, trades=buy + sell,
+        bought_cost=_f(s.get("bought_cost")), sold_income=_f(s.get("sold_income")),
+        avg_buy_usd=(_f(s.get("bought_cost")) / buy if buy else 0.0),
+        avg_trade_usd=(realized / sell if sell else 0.0),   # 均每笔（按已平仓笔算）
+        token_num=tn, winrate=_f(pnl.get("winrate")), dist=dist,
+        avg_hold_s=_f(pnl.get("avg_holding_period")),
+        name=(common.get("name") or common.get("nick_name") or common.get("twitter_name")
+              or common.get("ens") or ""),
+        tags=common.get("tags") or [],
+        created_at=_f(common.get("created_at")),
+        twitter_fans=int(_f(common.get("twitter_fans_num") or common.get("followers_count"))),
+        is_verified=bool(common.get("is_blue_verified")),
+        created_token_count=int(_f(common.get("created_token_count"))),
+    )
+
+def _activity_summary(raw: dict) -> dict:
+    """从逐笔 activity 抽样算：进场市值分布（<$100k 占比、中位数）+ 5 秒闪买闪卖占比 + 均 gas。"""
+    acts = []
+    if isinstance(raw, dict):
+        acts = raw.get("activities") or (raw.get("data") or {}).get("activities") or []
+    mcaps = []
+    for a in acts:
+        if a.get("event_type") != "buy":
+            continue
+        tok = a.get("token") or {}
+        supply = _f(tok.get("total_supply")); px = _f(a.get("price_usd"))
+        if supply > 0 and px > 0:
+            mcaps.append(px * supply)
+    mcaps.sort()
+    under_100k = (sum(1 for m in mcaps if m < 100_000) / len(mcaps)) if mcaps else 0.0
+    median_mcap = mcaps[len(mcaps) // 2] if mcaps else 0.0
+    # 闪买闪卖：按 token 配对 buy→其后首个 sell，间隔 ≤5 秒计一次 flip
+    by_tok: dict = {}
+    for a in acts:
+        by_tok.setdefault((a.get("token") or {}).get("address"), []).append(a)
+    pairs = fast = 0
+    for evs in by_tok.values():
+        evs = sorted(evs, key=lambda e: _f(e.get("timestamp")))
+        last_buy = None
+        for e in evs:
+            if e.get("event_type") == "buy":
+                last_buy = _f(e.get("timestamp"))
+            elif e.get("event_type") == "sell" and last_buy is not None:
+                pairs += 1
+                if _f(e.get("timestamp")) - last_buy <= 5:
+                    fast += 1
+                last_buy = None
+    gas = [_f(a.get("gas_usd")) for a in acts if _f(a.get("gas_usd")) > 0]
+    return dict(sampled=len(acts), entry_under_100k=round(under_100k, 4),
+                median_entry_mcap=round(median_mcap, 2),
+                fast_flip_rate=round(fast / pairs, 4) if pairs else 0.0,
+                avg_gas_usd=round(sum(gas) / len(gas), 4) if gas else 0.0)
+
+def wallet_tags(w: dict, summ: dict, dev: dict | None) -> list:
+    """按交易风格打通俗标签（确定性规则）。每个标签带 emoji + 一句大白话，中英双语（见 name/desc
+    与 name_en/desc_en）——前端按当前语言直接挑一份展示，切换语言瞬时生效，不必重新查询。可命中多个。"""
+    tags = []
+    def add(emoji, name, desc, name_en, desc_en):
+        tags.append(dict(emoji=emoji, name=name, desc=desc, name_en=name_en, desc_en=desc_en))
+    trades, tn = w["trades"], max(1, w["token_num"])
+    big_win = (w["dist"]["gt_5"] + w["dist"]["x2_5"]) / tn
+    big_loss = w["dist"]["lt_n50"] / tn
+    early = summ["entry_under_100k"]; flip = summ["fast_flip_rate"]
+    # dev 优先（发币方）：dev 仅在"发币数 > 交易币数一半"时才由端点传入（见 api_wallet），
+    # 故顺手发过一两个币、主要在交易的钱包不会被误标为发币方。
+    # dev is not None 时（发币数>交易币数一半），进场时机/胜率类标签对"自己发的币"没有参考意义——
+    # 自己发的币想多早进场就多早、想多低市值就多低，不是选币眼光。狙击手/高胜率/冷门捡漏这三个
+    # 标签直接抑制掉，换成「自产自销」说明这种行为模式（用户指正：这类地址需要单独定义标签）。
+    if dev is not None:
+        rug = dev.get("rug_rate", 0.0)
+        pct = round(w["created_token_count"] / max(1, w["token_num"]) * 100)
+        cnt = w['created_token_count'] or dev.get('analyzed', 0)
+        rug_zh = f"，rug 率 {round(rug*100)}%（工厂号嫌疑）" if rug >= 0.5 else "，看 Dev 信誉分"
+        rug_en = f", rug rate {round(rug*100)}% (factory suspect)" if rug >= 0.5 else ", check the Dev-reputation score"
+        add("🏭", "发币方 / Dev", f"发过 {cnt} 个币（占交易 {min(pct,100)}%+）" + rug_zh,
+            "Token creator / Dev", f"Launched {cnt} tokens (≥{min(pct,100)}% of its traded tokens)" + rug_en)
+        add("🏗️", "自产自销", f"交易的币里 {min(pct,100)}%+ 是自己发的——进场时机/胜率对自己发的币没意义，别看这类标签",
+            "Self-dealer", f"≥{min(pct,100)}% of its traded tokens are its own launches — entry timing/win-rate mean nothing on its own tokens, ignore those tags")
+    # 交易风格
+    if trades >= 2000:
+        add("🤖", "机器人 / 科学家", f"7D {trades} 笔，人手根本跟不上，只能机器跟",
+            "Bot / Quant", f"{trades} trades in 7D — no human keeps up with that, only a bot can")
+    if flip >= 0.3:
+        add("⚡", "闪电手", f"{round(flip*100)}% 的仓位 5 秒内买卖，抢的是速度不是判断",
+            "Flash flipper", f"{round(flip*100)}% of positions bought & sold within 5s — racing on speed, not judgment")
+    if dev is None and early >= 0.8:
+        add("🎯", "狙击手", f"{round(early*100)}% 进场市值 <$100k，专抢刚开盘的超早期",
+            "Sniper", f"{round(early*100)}% of entries are <$100k mcap — hunting the earliest possible entries")
+    if w["avg_hold_s"] >= 5 * 86400 and trades < 200:
+        add("💎", "钻石手", "持仓久、下手少，拿得住", "Diamond hands", "Holds long, trades rarely — has conviction")
+    if w["avg_buy_usd"] >= 5000:
+        add("🐋", "巨鲸", f"单笔平均建仓 ${round(w['avg_buy_usd']):,}，体量大",
+            "Whale", f"Avg position size ${round(w['avg_buy_usd']):,} — moves real size")
+    if dev is None and w["winrate"] >= 0.65 and trades >= 15:
+        add("🏆", "高胜率", f"{round(w['winrate']*100)}% 的币最终是赚的，选币眼光稳",
+            "High win-rate", f"{round(w['winrate']*100)}% of tokens ended up profitable — picks well")
+    if 0 < w["avg_hold_s"] < 3600 and flip < 0.3 and trades >= 30:
+        add("🐇", "快枪手", f"平均持仓 {_fmt_dur(w['avg_hold_s'],'zh')}，进出快但不是纯秒级对倒",
+            "Quick-draw", f"Avg hold {_fmt_dur(w['avg_hold_s'],'en')} — in and out fast, but not pure second-level flipping")
+    if dev is None and 0 < summ["median_entry_mcap"] < 30000:
+        add("🔦", "冷门捡漏", f"中位进场市值仅 ${round(summ['median_entry_mcap']):,}，专挑没人关注的小币",
+            "Obscure hunter", f"Median entry mcap only ${round(summ['median_entry_mcap']):,} — hunts tokens nobody's watching")
+    # 结果画像
+    if w["realized_profit"] > 20000 and big_loss <= 0.05:
+        add("📈", "真高手", "净赚且极少大亏，止损纪律好", "True skill", "Net profitable with very few big losses — solid stop-loss discipline")
+    elif big_loss >= 0.3 and w["realized_profit"] < 0:
+        add("🩸", "亏损韭菜", f"{round(big_loss*100)}% 的币亏超 50%，长期净亏",
+            "Bag holder", f"{round(big_loss*100)}% of tokens lost over 50% — net losing long-term")
+    elif big_win >= 0.02 and w["winrate"] < 0.35 and w["realized_profit"] > 0:
+        add("🎰", "赌狗打法", "胜率低但靠少数暴击回本，波动极大",
+            "Gambler", "Low win-rate but a few huge hits carry the P&L — highly volatile style")
+    if trades < 60 and w["realized_profit"] > 0 and flip < 0.1:
+        add("🐌", "慢工出细活", "低频、可复制，最适合跟单", "Slow & steady", "Low frequency, repeatable — the easiest style to copy")
+    if not tags:
+        add("🧭", "普通交易者", "没有特别突出的风格标签", "Regular trader", "No standout style tags")
+    return tags
+
+WALLET_CFG = dict(
+    track_w=dict(tail=0.34, upside=0.28, roi=0.16, win=0.10, size=0.12),  # 真实战绩·因子权重
+    copy_w=dict(entry=0.22, profit=0.22, hold=0.20, feasible=0.18, edge=0.18),  # 可跟单·因子权重
+    low_mcap_drift_per_s=0.015,   # 低市值币每秒价格漂移（延迟越久，你追进去越贵）
+    self_deal_discount=0.45,      # 自产自销折算：大多数交易是自己发的币时，进场时机/胜率类因子
+                                   # 都是自己说了算，真实战绩分·可跟单分参考意义大打折扣——大幅打折但保留数字
+)
+
+def _discount_self_dealing(score: dict) -> dict:
+    """该地址大多数交易的是自己发的币（见 api_wallet 的 dev 判定门槛）：进场时机/胜率类因子失真，
+    大幅打折但保留数字（不隐藏），前端据此展示提示。"""
+    d = dict(score)
+    d["score"] = round(d["score"] * WALLET_CFG["self_deal_discount"])
+    d["self_dealing"] = True
+    return d
+
+def track_record_score(w: dict) -> dict:
+    """真实战绩分：这交易员是不是真有本事（按盈亏分布调整）。低胜率也能高分——只要大亏极少、
+    净利为正（= 止损纪律好）。因子各 0..100，加权得总分。"""
+    tn = max(1, w["token_num"]); d = w["dist"]
+    tail = 1 - d["lt_n50"] / tn                                   # 大亏(<−50%)越少越好 = 止损纪律
+    upside = (d["gt_5"] + d["x2_5"] + d["x0_2"]) / tn             # 有多少币最终是赚的
+    roi = _clamp((w["roi"] + 0.05) / 0.35)                        # ROI −5%→0，+30%→满
+    win = _clamp(w["winrate"] / 0.5)                              # 胜率 50%→满（低权重）
+    size = _clamp((tn - 20) / 300)                               # 样本量置信
+    wt = WALLET_CFG["track_w"]
+    facs = dict(tail=tail, upside=upside, roi=roi, win=win, size=size)
+    score = round(100 * sum(wt[k] * _clamp(v) for k, v in facs.items()))
+    labels = dict(tail="止损纪律", upside="盈利面", roi="资金回报", win="胜率", size="样本量")
+    labels_en = dict(tail="Stop-loss discipline", upside="Profit share", roi="Capital ROI",
+                      win="Win rate", size="Sample size")
+    factors = [dict(key=k, name=labels[k], name_en=labels_en[k], score=round(100 * _clamp(v)), weight=wt[k])
+               for k, v in facs.items()]
+    return dict(score=score, factors=factors)
+
+def copytrade_score(w: dict, summ: dict) -> dict:
+    """可跟单分：你跟进后能拿到多少（≠ 他多能赚）。5 个扣分因子（对齐参考页）：
+    进场市值太早→你接盘 · 单笔利润太薄→滑点gas吃光 · 持仓太短→跟不上 · 笔数太多→只能机器跟 · 靠速度=不可复制。"""
+    entry = _clamp(0.12 + (1 - summ["entry_under_100k"]))                 # 进场越早分越低
+    profit = _clamp(w["avg_trade_usd"] / 80.0)                            # 均每笔越薄分越低
+    hold = _clamp((1 - summ["fast_flip_rate"] * 1.6)
+                  * _clamp(w["avg_hold_s"] / 172800 + 0.15))              # 闪买闪卖/持仓极短→跟不上
+    feasible = _clamp(1 - w["trades"] / 2500.0)                          # 笔数越多越只能机器跟
+    edge = _clamp(1 - 0.6 * summ["entry_under_100k"] - 0.6 * summ["fast_flip_rate"])  # 靠速度/规模化薄利=难复制
+    wt = WALLET_CFG["copy_w"]
+    facs = dict(entry=entry, profit=profit, hold=hold, feasible=feasible, edge=edge)
+    score = round(100 * sum(wt[k] * v for k, v in facs.items()))
+    meta = dict(entry=("进场市值", f"{round(summ['entry_under_100k']*100)}% <$100k"
+                       + ("，太早只能接盘" if summ['entry_under_100k'] > 0.7 else "")),
+                profit=("单笔利润空间", f"均每笔 ${round(w['avg_trade_usd'],2)}"
+                        + ("，滑点+gas 吃光" if w['avg_trade_usd'] < 30 else "")),
+                hold=("持仓 vs 延迟", f"均持 {_fmt_dur(w['avg_hold_s'],'zh')}，"
+                      f"{round(summ['fast_flip_rate']*100)}% 是 5 秒内"),
+                feasible=("执行可行性", f"7天 {w['trades']} 笔"
+                          + ("，只能机器跟" if w['trades'] > 1000 else "")),
+                edge=("优势类型", "靠速度/规模化薄利 = 身份"
+                      if (summ['entry_under_100k'] > 0.7 or summ['fast_flip_rate'] > 0.3)
+                      else "靠选币/择时 = 可学"))
+    meta_en = dict(entry=("Entry mcap", f"{round(summ['entry_under_100k']*100)}% <$100k"
+                          + (", too early — you'd be the exit liquidity" if summ['entry_under_100k'] > 0.7 else "")),
+                   profit=("Profit per trade", f"avg ${round(w['avg_trade_usd'],2)}/trade"
+                           + (", slippage+gas eats it all" if w['avg_trade_usd'] < 30 else "")),
+                   hold=("Hold vs latency", f"avg hold {_fmt_dur(w['avg_hold_s'],'en')}, "
+                         f"{round(summ['fast_flip_rate']*100)}% within 5s"),
+                   feasible=("Execution feasibility", f"{w['trades']} trades/7D"
+                             + (", only a bot can keep up" if w['trades'] > 1000 else "")),
+                   edge=("Edge type", "Speed/scale on thin margins = his identity"
+                         if (summ['entry_under_100k'] > 0.7 or summ['fast_flip_rate'] > 0.3)
+                         else "Picking/timing = learnable"))
+    factors = [dict(key=k, name=meta[k][0], name_en=meta_en[k][0], score=round(100 * v),
+                     note=meta[k][1], note_en=meta_en[k][1], weight=wt[k])
+               for k, v in facs.items()]
+    return dict(score=score, factors=factors)
+
+def copytrade_backtest(w: dict, summ: dict, latency_s: float, slippage_pct: float, gas_usd: float) -> dict:
+    """跟单回测：跟单单笔 = 钱包单笔% − 延迟漂移 − 双边滑点 − gas。
+    低市值币延迟漂移最狠（你晚 N 秒进场，价格已被抢高）。抄单陷阱敞口 = 钱包 7D − 跟单者 7D。"""
+    wallet_pct = (w["realized_profit"] / w["bought_cost"]) if w["bought_cost"] > 0 else w["roi"]
+    # 钳制到合理区间：dev/发币钱包的 bought_cost 极小 → 原始比值会爆到几千%，跟单叙事失真。
+    wallet_pct = _clamp(wallet_pct or 0.0001, -0.9, 3.0)
+    drift_per_s = WALLET_CFG["low_mcap_drift_per_s"] * (0.3 + 0.7 * summ["entry_under_100k"])
+    drift = latency_s * drift_per_s
+    slip = 2 * slippage_pct                                        # 双边（进+出）
+    gas_pct = (gas_usd / w["avg_buy_usd"]) if w["avg_buy_usd"] > 0 else 0.0
+    copy_pct = wallet_pct - drift - slip - gas_pct
+    wallet_7d = w["realized_profit"]
+    copy_7d = wallet_7d * (copy_pct / wallet_pct) if wallet_pct else 0.0
+    return dict(latency_s=latency_s, slippage_pct=slippage_pct, gas_usd=gas_usd,
+                wallet_pct=round(wallet_pct, 4), copy_pct=round(copy_pct, 4),
+                drift=round(drift, 4), slip=round(slip, 4), gas_pct=round(gas_pct, 4),
+                wallet_7d=round(wallet_7d, 1), copy_7d=round(copy_7d, 1),
+                trap=round(wallet_7d - copy_7d, 1))
+
+def wallet_dev_profile(g: GMGNAdapter, chain: str, wallet: str) -> dict | None:
+    """钱包的 dev 信誉画像：复用选币侧的 dev_score（存活率主导 + 内盘沉底/换皮/安全扫描减分）。
+    数据源为该钱包的 created-tokens。非发币钱包（无发币历史）返回 None。"""
+    try:
+        ct = g.created_tokens(wallet)
+    except Exception:
+        return None
+    ctd = ct.get("data", ct) if isinstance(ct, dict) else {}
+    toks = ctd.get("tokens") or []
+    if not toks and int(_f(ctd.get("open_count"))) == 0 and int(_f(ctd.get("inner_count"))) == 0:
+        return None                                               # 非发币钱包
+    dp: dict = {}
+    _merge_created(dp, ctd)
+    scan = getattr(g, "_scan_dev_security", None)                 # Live 有逐币安全扫描；Mock 跳过
+    if callable(scan):
+        try:
+            scan(dp)
+        except Exception:
+            dp.pop("_recent", None)
+    else:
+        dp.pop("_recent", None)
+    dp["score"] = dev_score(dp)
+    return dp
+
+def _fmt_dur(sec: float, lang: str = "zh") -> str:
+    sec = _f(sec)
+    units = dict(zh=(" 秒", " 分", " 小时", " 天"), en=("s", "m", "h", "d"))[lang]
+    if sec < 60: return f"{int(sec)}{units[0]}"
+    if sec < 3600: return f"{round(sec/60)}{units[1]}"
+    if sec < 86400: return f"{round(sec/3600,1)}{units[2]}"
+    return f"{round(sec/86400,1)}{units[3]}"
+
+def wallet_verdict(w: dict, track: dict, copy: dict, dev: dict | None) -> dict:
+    """一句话结论（确定性规则，非 LLM）：高战绩+低可跟单 → 学纪律别抄入场；等。text/text_en 双语，
+    前端按当前语言直接挑一份展示。"""
+    ts, cs = track["score"], copy["score"]
+    if dev is not None:
+        ds = round((dev.get("score") or 0) * 100)
+        if ds < 40:
+            return dict(tone="bad", text=f"发币方钱包，Dev 信誉仅 {ds}/100（连环 rug / 换皮嫌疑）—— 别碰它发的新盘。",
+                        text_en=f"Token-creator wallet, Dev reputation only {ds}/100 (serial-rug / reskin suspect) — stay away from its new launches.")
+        return dict(tone="ok", text=f"发币方钱包，Dev 信誉 {ds}/100 —— 看它的存活率与安全记录再决定。",
+                    text_en=f"Token-creator wallet, Dev reputation {ds}/100 — check its survival rate and security record before deciding.")
+    if ts >= 65 and cs < 35:
+        return dict(tone="warn", text="高战绩、低可跟单 —— 学他的止损纪律，别抄他的入场；延迟和滑点会把薄利吃成负。",
+                    text_en="High track record, low copy-tradeability — learn his stop-loss discipline, don't copy his entries; latency and slippage will turn thin profit negative.")
+    if ts >= 60 and cs >= 55:
+        return dict(tone="good", text="战绩真实且可跟单性高 —— 低频、进场不算太早，值得小额跟一跟验证。",
+                    text_en="Genuine track record and high copy-tradeability — low frequency, entries not too early, worth a small copy-trade to verify.")
+    if ts < 40:
+        return dict(tone="bad", text="战绩一般偏弱 —— 不建议作为跟单对象。",
+                    text_en="Weak track record — not recommended as a copy-trade target.")
+    return dict(tone="ok", text="战绩中等 —— 可观察，跟单前先小额验证延迟/滑点损耗。",
+                text_en="Middling track record — worth watching; verify latency/slippage cost with a small trade before copying.")
 
 # ──────────────────────────────────────────────────────────────────────────
 # 6. LLM 判断（只对幸存者；占位启发式，标注真实接入点）
@@ -631,7 +1287,7 @@ class RiskManager:
             return False, "BLOCK 超出总敞口上限"
         return True, "ok"
 
-SUPPORTED_CHAINS = ("sol", "bsc", "base", "eth")
+SUPPORTED_CHAINS = ("sol", "bsc", "base", "eth", "robinhood")
 
 class AppState:
     """链改为「请求维度」：不再有全局当前链，按链缓存 adapter + trending 结果。
@@ -644,6 +1300,7 @@ class AppState:
         self._adapters: dict[str, GMGNAdapter] = {}              # chain -> 适配器（缓存）
         self._mock = MockGMGN()                                  # 无 key 时所有链共用一个 Mock
         self._trending_cache: dict[str, tuple] = {}             # chain -> (monotonic_ts, rows)
+        self._trending_last_good: dict[str, list] = {}          # chain -> 最近一次非空热榜（限流/空榜兜底，列表不清空）
         self.risk = RiskManager()
         self.positions: list[dict] = []          # 每项含 entry 快照 + cycles + chain
         self.trending_cmds: dict[str, str] = load_trending_cmds()   # 按链热榜命令（落盘持久，重启不丢）
@@ -675,6 +1332,7 @@ class AppState:
         self.live = True
         self._adapters.clear()
         self._trending_cache.clear()
+        self._trending_last_good.clear()              # 适配器换了(mock→live)，旧兜底作废
 
     def get_trending_cmd(self, chain: str) -> str:
         return self.trending_cmds.get(chain) or default_trending_cmd(chain)
@@ -687,15 +1345,26 @@ class AppState:
         """重置该链热榜命令为默认（删除用户覆盖 + 作废缓存 + 落盘）。"""
         self.trending_cmds.pop(chain, None)
         self._trending_cache.pop(chain, None)
+        self._trending_last_good.pop(chain, None)     # 命令变了，旧兜底不能再沿用
         save_trending_cmds(self.trending_cmds)
 
     def trending_rows(self, chain: str) -> list:
-        """取某链热榜行：TTL 内复用缓存（同链多 tab 共享一次 cli），过期才真打 cli。"""
+        """取某链热榜行：TTL 内复用缓存（同链多 tab 共享一次 cli），过期才真打 cli。
+        瞬时拉取失败/空榜时回退到「最近一次非空结果」，避免一次限流就把整页清空。"""
         now = time.monotonic()
         hit = self._trending_cache.get(chain)
         if hit and (now - hit[0]) < TRENDING_CACHE_TTL:
             return hit[1]
-        rows = self.adapter_for(chain).market_trending(cmd=self.get_trending_cmd(chain))
+        try:
+            rows = self.adapter_for(chain).market_trending(cmd=self.get_trending_cmd(chain))
+        except Exception as e:
+            rows = []
+            log("TRENDING_FAIL", chain, f"热榜拉取失败：{e}")
+        if not rows and self._trending_last_good.get(chain):
+            log("TRENDING_STALE", chain, "本轮空榜/失败 → 沿用最近一次非空热榜，列表不清空")
+            rows = self._trending_last_good[chain]
+        elif rows:
+            self._trending_last_good[chain] = rows           # 仅缓存非空结果作为兜底
         self._trending_cache[chain] = (now, rows)
         return rows
 
@@ -762,14 +1431,31 @@ def screen_once(chain: str) -> dict:
             continue
         survivors.append(f)
 
-    # STEP 4 评分排序（ML 占位）：先给个临时拥挤度估计用于打分，再按分数排序砍到 llm_max
-    scored = []
-    for f in survivors:
-        tmp_crowd = "late" if f.chg_1h >= 2.0 else "early"
-        scored.append((priority_score(f, 0.8, tmp_crowd), f))
+    # STEP 4a 初排（无 dev）：先给个临时拥挤度估计用于打分，按动能分排序
+    def _crowd(f): return "late" if f.chg_1h >= 2.0 else "early"
+    scored = [(priority_score(f, 0.8, _crowd(f)), f) for f in survivors]
     scored.sort(key=lambda x: -x[0])
-    to_llm = scored[:CFG["llm_max"]]
-    for sc, f in scored[CFG["llm_max"]:]:
+    # STEP 4b dev 评估维度：只对排序靠前的 dev_pool_n 个额外查 dev 历史（带 TTL 缓存），
+    # 算 dev 子分折进 priority_score 重排——dev 好的上浮、连环发币/删推/已清仓的下沉。
+    pool = scored[:CFG["dev_pool_n"]]
+    # 并发拉 dev 历史：每个 dev 内含 info+created+逐币安全多次 cli、彼此独立，串行会让冷缓存首轮叠到上百次
+    # 子进程调用（→「一直 loading」）。线程池并发拉取（subprocess 等待时释放 GIL），评分/过滤仍按原序串行做，
+    # 保证 decisions 顺序与结果确定性不变。
+    feats = [f for _, f in pool]
+    profiles = _fetch_dev_profiles(g, chain, [f.address for f in feats])
+    dev_ok = []
+    for f in feats:
+        f.dev = profiles.get(f.address)
+        f.dev_eval = dev_score(f.dev)
+        if f.dev_eval < CFG["min_dev_score"]:           # dev 评分过滤：工厂号/连环换皮/喷币 → 直接砍（不进 LLM/待决策）
+            decisions.append(_reject(f, _dev_reject_reason(f), 3, None))
+            continue
+        dev_ok.append(f)
+    pool = [(priority_score(f, 0.8, _crowd(f), f.dev_eval), f) for f in dev_ok]
+    pool.sort(key=lambda x: -x[0])
+    ranked = pool + scored[CFG["dev_pool_n"]:]          # dev 重排的头部在前，池外按初排分续后
+    to_llm = ranked[:CFG["llm_max"]]
+    for sc, f in ranked[CFG["llm_max"]:]:
         decisions.append(_reject(f, "REJECT 排序：优先级低于本轮 LLM 名额", 3, None))
 
     # STEP 5 LLM 只对幸存者解释；STEP 6 仓位由代码算；产出候选（不执行）
@@ -786,7 +1472,7 @@ def screen_once(chain: str) -> dict:
         size = position_size()
         # 组合风控不在此阻断，只标 risk_warn（人在环：提示而非硬拦）
         allow, rnote = ST.risk.gate(size, n_pos, exposure)
-        pri = priority_score(f, v.conviction, v.crowdedness)
+        pri = priority_score(f, v.conviction, v.crowdedness, f.dev_eval)
         decisions.append(dict(
             decision=dict(symbol=f.symbol_safe, address=f.address, action="ACTION",
                           reason="通过全部闸门 · 待决策", size_sol=size, risk_warn=(not allow),
@@ -821,6 +1507,23 @@ def _public_broadcast_loop():
             _PUBLIC_CACHE["err"] = str(e)
         stop.wait(DEFAULT_POLL_S)
 
+def _dev_reject_reason(f) -> str:
+    """dev 评分过滤的拒绝理由（demo 风格：点明工厂号/换皮/喷币/已清仓）。"""
+    dp = f.dev or {}
+    bits = []
+    if dp.get("analyzed", 0) > 0:
+        bits.append(f"近 {dp['analyzed']} 币 rug率 {dp.get('rug_rate', 0)*100:.0f}%")
+    if dp.get("inner_count", 0) > 50:
+        bits.append(f"内盘沉底 {dp['inner_count']}")
+    if dp.get("sec_unsafe", 0) > 0:
+        bits.append("发过不安全币:" + "·".join(dp.get("sec_risks", [])))
+    if _dev_reskin(dp) >= 0.25:
+        bits.append("换皮重发")
+    if dp.get("exited"):
+        bits.append("已清仓本币")
+    detail = ("：" + " · ".join(bits)) if bits else ""
+    return f"REJECT Dev 信誉低（评分 {round((f.dev_eval or 0)*100)}/100{detail}）"
+
 def _reject(f, reason, gate_idx, v):
     log("FILTER", f.symbol_safe, reason)
     return dict(decision=dict(symbol=f.symbol_safe, address=f.address, action="SKIP",
@@ -835,7 +1538,22 @@ def _feat(f):
                 smart_degen=f.smart_degen, renowned=f.renowned, sm_confluence=f.sm_confluence,
                 sniper_count=f.sniper_count, chg_1h=round(f.chg_1h, 3), chg_5m=round(f.chg_5m, 3),
                 buy_ratio=round(f.buy_ratio, 2), turnover=round(f.turnover, 2),
-                liquidity=f.liquidity, mcap=f.mcap, age_min=round(f.age_min, 1))
+                liquidity=f.liquidity, mcap=f.mcap, age_min=round(f.age_min, 1),
+                # dev 评估维度（仅查过 dev 历史的幸存者非空）
+                dev_score=(round(f.dev_eval, 2) if f.dev_eval is not None else None),
+                dev_launches=(f.dev.get("analyzed") if f.dev else None),     # 历史发币(分析的币数)
+                dev_alive=(f.dev.get("alive") if f.dev else None),           # 存活
+                dev_rugged=(f.dev.get("rugged") if f.dev else None),         # rug 次数
+                dev_rug_rate=(f.dev.get("rug_rate") if f.dev else None),     # rug 率
+                dev_inner_count=(f.dev.get("inner_count") if f.dev else None),   # 内盘沉底
+                dev_survival=(f.dev.get("survival_rate") if f.dev else None),    # 开外盘率
+                dev_sec_unsafe=(f.dev.get("sec_unsafe") if f.dev else None),     # 安全扫描:不安全币数
+                dev_sec_checked=(f.dev.get("sec_checked") if f.dev else None),
+                dev_sec_risks=(f.dev.get("sec_risks") if f.dev else None),      # 风险标签
+                dev_ath_mc=(f.dev.get("ath_mc") if f.dev else None),
+                dev_exited=(f.dev.get("exited") if f.dev else None),
+                dev_own_reuse=(f.dev.get("own_img_reuse") if f.dev else None),   # dev 自己复用 logo 次数
+                dev_reskin=(_dev_reskin(f.dev) >= 0.25 if f.dev else None))
 
 def _portfolio():
     return dict(open_positions=len(ST.positions), max_concurrent=CFG["max_concurrent_positions"],
@@ -1013,6 +1731,16 @@ def do_unmonitor(address: str) -> dict:
 # ──────────────────────────────────────────────────────────────────────────
 app = FastAPI(title="GMGN AI Trader (local)")
 
+@app.middleware("http")
+async def _no_cache(request, call_next):
+    """本地开发工具：禁用一切缓存，改前端 index.html 后普通刷新即生效（不用硬刷 Cmd+Shift+R）。
+    对 API 响应无副作用（本就是动态数据）；仅本机后端，不涉及 CDN/公网缓存。"""
+    resp = await call_next(request)
+    resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    resp.headers["Pragma"] = "no-cache"
+    resp.headers["Expires"] = "0"
+    return resp
+
 class ConfigIn(BaseModel):
     api_key: str = ""        # 留空则沿用环境里已有的 key（不覆盖）
     signing_key: str = ""
@@ -1039,6 +1767,14 @@ class ChainIn(BaseModel):
 
 class ModeIn(BaseModel):
     mode: str                # "LIVE" | "SHADOW"
+
+class WalletIn(BaseModel):
+    chain: str = "sol"
+    address: str
+    latency_s: float = 3.0       # 跟单回测：你比钱包晚几秒进场
+    slippage_pct: float = 0.05   # 单边滑点（回测按双边计）
+    gas_usd: float = 0.2         # 每笔 gas
+    sample: int = 200            # 逐笔 activity 抽样上限（最近 N 笔）
 
 def _block_if_public():
     """公开演示为只读：所有写操作（含触发 CLI / 改配置 / 买卖）一律拒绝。"""
@@ -1117,6 +1853,7 @@ def api_settings(s: SettingsIn):
                 raise HTTPException(400, "命令必须以 `gmgn-cli market trending` 开头")
             ST.set_trending_cmd(ch, cmd)         # set_trending_cmd 内已落盘
             ST._trending_cache.pop(ch, None)     # 命令变了，作废该链缓存
+            ST._trending_last_good.pop(ch, None) # 同时作废兜底，免得沿用旧命令的结果
     return dict(ok=True, trending_cmd=ST.get_trending_cmd(ch))
 
 @app.post("/api/settings/reset")
@@ -1143,6 +1880,70 @@ def api_run(r: RunIn):
             return JSONResponse(screen_once(ch))
         except Exception as e:
             raise HTTPException(502, f"扫描失败：{e}")
+
+def _sample_activity(g: GMGNAdapter, addr: str, target: int) -> dict:
+    """抽样最近 N 笔逐笔交易：翻页累积到 target（或翻页耗尽），最多 4 页防止烧配额。"""
+    target = max(20, min(int(target or 200), 400))
+    acts: list = []; cursor = None
+    for _ in range(4):
+        raw = g.wallet_activity(addr, limit=min(100, target - len(acts)), cursor=cursor)
+        data = raw.get("data", raw) if isinstance(raw, dict) else {}
+        page = data.get("activities") or []
+        acts.extend(page)
+        cursor = data.get("next") or data.get("cursor") or data.get("next_cursor")
+        if not cursor or not page or len(acts) >= target:
+            break
+    return dict(activities=acts[:target])
+
+@app.post("/api/wallet")
+def api_wallet(w: WalletIn):
+    """钱包评估：交易风格标签 + 真实战绩分 + 可跟单分 + 跟单回测（+ dev 信誉，若为发币钱包）。"""
+    _block_if_public()
+    ch = valid_chain(w.chain)
+    addr = (w.address or "").strip()
+    if not addr:
+        raise HTTPException(400, "缺少钱包地址")
+    g = ST.adapter_for(ch)
+    try:
+        raw_stats = g.portfolio_stats(addr)
+    except Exception as e:
+        raise HTTPException(502, f"查询钱包统计失败：{e}")
+    stats = _norm_wallet_stats(raw_stats)
+    try:
+        summ = _activity_summary(_sample_activity(g, addr, w.sample))
+    except Exception:
+        summ = dict(sampled=0, entry_under_100k=0.0, median_entry_mcap=0.0,
+                    fast_flip_rate=0.0, avg_gas_usd=0.0)
+    # 认定"发币方钱包"：自己发的币数 > 交易过的币数的一半，才算 dev（否则只是顺手发过币的交易者）。
+    # 满足才查 dev 信誉（省一次 cli），并据此打「发币方 / Dev」标签 + 展示 Dev 信誉卡。
+    ctc, tnum = stats["created_token_count"], max(1, stats["token_num"])
+    dev = wallet_dev_profile(g, ch, addr) if (ctc > 0 and ctc > 0.5 * tnum) else None
+    # GMGN portfolio stats 偶尔会在 trades=0（buy=sell=0，从没真实买卖过）的情况下，仍然返回非零
+    # token_num/dist（疑似把转入/空投持有的代币也计进去了）——这类"幽灵持仓"如果照常喂进打分公式，
+    # tail/upside 等因子会把"完全没有数据"误判成"从不亏钱"，算出一个看似正常但毫无依据的高分。
+    # 无真实交易记录时直接跳过打分/回测，明确告知用户，而不是硬凑一个数字。
+    no_trades = stats["trades"] == 0
+    if no_trades:
+        tags = [dict(emoji="❔", name="无交易记录", desc="链上没有真实买卖记录——可能是新钱包，或持有的代币是转入/空投所得，从未交易过，无法评估战绩。",
+                     name_en="No trading history", desc_en="No real buy/sell activity on-chain — this may be a new wallet, or any tokens it holds were transferred/airdropped in rather than traded, so there isn't enough data to score.")]
+        track = dict(score=0, factors=[])
+        copy = dict(score=0, factors=[])
+        bt = None
+        verdict = dict(tone="warn", text="该地址暂无真实交易记录，无法评估真实战绩分 / 可跟单分 / 跟单回测。",
+                        text_en="This address has no real trading history yet, so track-record, copy-tradeability, and the backtest can't be scored.")
+    else:
+        tags = wallet_tags(stats, summ, dev)
+        track = track_record_score(stats)
+        copy = copytrade_score(stats, summ)
+        if dev is not None:
+            track = _discount_self_dealing(track)
+            copy = _discount_self_dealing(copy)
+        bt = copytrade_backtest(stats, summ, w.latency_s, w.slippage_pct, w.gas_usd)
+        verdict = wallet_verdict(stats, track, copy, dev)
+    return JSONResponse(dict(
+        chain=ch, address=addr, live=ST.is_live_adapter, no_trades=no_trades,
+        stats=stats, activity=summ, tags=tags,
+        track=track, copy=copy, backtest=bt, dev=dev, verdict=verdict))
 
 @app.post("/api/buy")
 def api_buy(b: BuyIn):
